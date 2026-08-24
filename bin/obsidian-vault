@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Unlock a gocryptfs-encrypted Obsidian vault, run Obsidian on it, re-lock on exit.
+# https://github.com/voloch/obsidian-gocryptfs-wrapper
+set -euo pipefail
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/obsidian-vault/config"
+[ -f "$CONFIG" ] && . "$CONFIG"
+
+CIPHER="${VAULT_CIPHER:-$HOME/filen-sync/vault.enc}"
+MOUNT="${VAULT_MOUNT:-$HOME/mnt/vault}"
+
+notify() { command -v notify-send >/dev/null && notify-send -a "Obsidian Vault" "$1" "${2:-}" || echo "$1: ${2:-}" >&2; }
+die() { notify "Vault error" "$1"; echo "error: $1" >&2; exit 1; }
+
+# Emit the password-prompt command, one argv element per line.
+#
+# gocryptfs splits a single -extpass value on whitespace and never runs it
+# through a shell, so quoting inside one -extpass does NOT work. Each argv
+# element must be passed as its own -extpass flag; see build_extpass below.
+askpass_args() {
+  local gui=0
+  [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && gui=1
+  local de="${XDG_CURRENT_DESKTOP:-}"
+  if [ "$gui" = 1 ]; then
+    case "${de,,}" in
+      *kde*|*plasma*|*lxqt*)
+        command -v kdialog >/dev/null && {
+          printf '%s\n' kdialog --title "Obsidian Vault" --password "Unlock encrypted vault:"; return; } ;;
+      *gnome*|*xfce*|*cinnamon*|*mate*|*budgie*|*unity*)
+        command -v zenity >/dev/null && {
+          printf '%s\n' zenity --password --title="Unlock encrypted vault"; return; } ;;
+    esac
+    # Desktop unknown or preferred tool missing: take whatever is installed.
+    command -v kdialog >/dev/null && {
+      printf '%s\n' kdialog --title "Obsidian Vault" --password "Unlock encrypted vault:"; return; }
+    command -v zenity >/dev/null && {
+      printf '%s\n' zenity --password --title="Unlock encrypted vault"; return; }
+  fi
+  command -v systemd-ask-password >/dev/null \
+    && printf '%s\n' systemd-ask-password "Unlock encrypted vault:" \
+    || die "no password prompt available (install kdialog or zenity)"
+}
+
+build_extpass() {
+  local a
+  EXTPASS=()
+  while IFS= read -r a; do EXTPASS+=(-extpass "$a"); done < <(askpass_args)
+}
+
+[ -f "$CIPHER/gocryptfs.conf" ] || die "no vault at $CIPHER (run: gocryptfs -init \"$CIPHER\")"
+mkdir -p "$MOUNT"
+
+# If something else already mounted it, use it but don't tear it down on exit.
+owned=1
+if mountpoint -q "$MOUNT"; then
+  owned=0
+else
+  [ -z "$(ls -A "$MOUNT")" ] || die "$MOUNT is not empty and not a mountpoint"
+  build_extpass
+  gocryptfs "${EXTPASS[@]}" "$CIPHER" "$MOUNT" || die "unlock failed (wrong password or cancelled)"
+fi
+
+unlock_cleanup() {
+  [ "$owned" -eq 1 ] || return 0
+  cd /            # never hold the mount busy from our own cwd
+  sync
+  # Obsidian can outlive its launcher; keep retrying rather than forcing a lazy
+  # unmount, which would detach the mount while writes are still in flight.
+  for _ in $(seq 1 60); do
+    fusermount -u "$MOUNT" 2>/dev/null && { notify "Vault locked"; return 0; }
+    sleep 2
+  done
+  notify "Vault still unlocked" "$MOUNT is busy. Close Obsidian, then run: vault-lock"
+}
+trap unlock_cleanup EXIT INT TERM
+
+# Obsidian's CLI takes a URI, not a bare path.
+enc=$(printf '%s' "$MOUNT" | od -An -tx1 -v | tr -d ' \n' | sed 's/../%&/g')
+obsidian "obsidian://open?path=$enc" || true

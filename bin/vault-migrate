@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Copy an existing plaintext Obsidian vault into the encrypted vault, then
+# verify every file byte-for-byte through the encryption layer.
+#
+# Usage: vault-migrate <plaintext-vault-dir>
+# The source directory is never modified or deleted; removing it is your call.
+set -euo pipefail
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/obsidian-vault/config"
+[ -f "$CONFIG" ] && . "$CONFIG"
+
+SRC="${1:-}"
+CIPHER="${VAULT_CIPHER:-$HOME/filen-sync/vault.enc}"
+MOUNT="${VAULT_MOUNT:-$HOME/mnt/vault}"
+
+[ -n "$SRC" ]  || { echo "usage: vault-migrate <plaintext-vault-dir>" >&2; exit 1; }
+[ -d "$SRC" ]  || { echo "no source dir: $SRC" >&2; exit 1; }
+[ -f "$CIPHER/gocryptfs.conf" ] || { echo "no vault at $CIPHER - run: gocryptfs -init \"$CIPHER\"" >&2; exit 1; }
+mkdir -p "$MOUNT"
+
+MANIFEST=$(mktemp) ; trap 'rm -f "$MANIFEST"' EXIT
+echo "==> checksumming $SRC"
+(cd "$SRC" && find . -type f -exec sha256sum {} + | sort -k2) > "$MANIFEST"
+echo "    $(wc -l < "$MANIFEST") files"
+
+unmount_vault() {
+  cd /            # our own cwd must not hold the mount busy
+  sync
+  for _ in $(seq 1 15); do
+    fusermount -u "$MOUNT" 2>/dev/null && { echo "vault locked"; return 0; }
+    sleep 1
+  done
+  echo "warning: $MOUNT still mounted (busy) - run vault-lock when free" >&2
+}
+
+if ! mountpoint -q "$MOUNT"; then
+  EXTPASS=()
+  while IFS= read -r a; do EXTPASS+=(-extpass "$a"); done < <(
+    if command -v kdialog >/dev/null; then
+      printf '%s\n' kdialog --title "Obsidian Vault" --password "Unlock encrypted vault:"
+    elif command -v zenity >/dev/null; then
+      printf '%s\n' zenity --password --title="Unlock encrypted vault"
+    else
+      printf '%s\n' systemd-ask-password "Unlock encrypted vault:"
+    fi)
+  gocryptfs "${EXTPASS[@]}" "$CIPHER" "$MOUNT" || { echo "unlock failed" >&2; exit 1; }
+  trap 'rm -f "$MANIFEST"; unmount_vault' EXIT
+fi
+
+echo "==> copying $SRC -> $MOUNT"
+rsync -a --info=stats2 "$SRC"/ "$MOUNT"/
+
+echo "==> verifying through the encryption layer"
+if (cd "$MOUNT" && sha256sum --quiet -c "$MANIFEST"); then
+  echo "OK: all $(wc -l < "$MANIFEST") files match. $SRC left untouched."
+else
+  echo "MISMATCH - do NOT delete $SRC" >&2
+  exit 1
+fi

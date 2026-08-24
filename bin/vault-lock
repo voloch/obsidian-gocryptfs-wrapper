@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Force-lock the vault (unmount). Reports what holds it open if busy.
+set -euo pipefail
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/obsidian-vault/config"
+[ -f "$CONFIG" ] && . "$CONFIG"
+MOUNT="${VAULT_MOUNT:-$HOME/mnt/vault}"
+
+mountpoint -q "$MOUNT" || { echo "already locked"; exit 0; }
+cd /
+sync
+if fusermount -u "$MOUNT" 2>/dev/null; then
+  echo "locked: $MOUNT"
+else
+  echo "busy - these processes hold it open:" >&2
+  fuser -vm "$MOUNT" 2>&1 >/dev/null || true
+  exit 1
+fi

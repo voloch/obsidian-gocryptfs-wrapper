@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Obsidian (Encrypted Vault)
+Comment=Unlock the encrypted vault and open Obsidian
+Exec=@BINDIR@/obsidian-vault
+Terminal=false
+Type=Application
+Icon=obsidian
+StartupWMClass=md.obsidian.Obsidian
+Categories=Office;
